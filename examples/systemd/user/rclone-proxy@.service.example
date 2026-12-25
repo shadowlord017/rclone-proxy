@@ -1,0 +1,43 @@
+# Example user unit: offline-capable FUSE proxy instance %i.
+#
+# Copy to ~/.config/systemd/user/rclone-proxy@.service, create
+# ~/.config/rclone-proxy/%i.env (see examples/rclone-proxy.env.example), then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rclone-proxy-backing@<instance>.service
+#   systemctl --user enable --now rclone-proxy@<instance>.service
+#
+# This is an example only; packages install neither user nor system units.
+
+[Unit]
+Description=Offline-capable FUSE proxy for rclone (instance %i)
+Documentation=https://github.com/shadowlord017/rclone-proxy#readme
+After=network-online.target rclone-proxy-backing@%i.service
+Wants=network-online.target rclone-proxy-backing@%i.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/rclone-proxy/%i.env
+
+ExecStart=/usr/bin/rclone-proxy daemon \
+    --instance %i \
+    --mount ${MOUNT} \
+    --backing ${BACKING_MOUNT} \
+    --cache-vfs ${CACHE_VFS} \
+    --cache-meta ${CACHE_META} \
+    --pin-dir ${PIN_DIR} \
+    --state-file ${STATE_FILE} \
+    --socket %t/rclone-proxy/%i.sock \
+    --probe ${PROBE_ADDR} \
+    --remote ${REMOTE} \
+    --rclone-config ${RCLONE_CONFIG} \
+    --backing-service rclone-proxy-backing@%i.service
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+ExecStopPost=-fusermount -uz ${MOUNT}
+
+[Install]
+WantedBy=default.target

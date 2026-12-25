@@ -1,0 +1,52 @@
+# Example user unit: backing rclone mount for rclone-proxy instance %i.
+#
+# Copy to ~/.config/systemd/user/rclone-proxy-backing@.service and make sure
+# ~/.config/rclone-proxy/%i.env exists (see examples/rclone-proxy.env.example).
+# This is an example only; packages install neither user nor system units.
+#
+# The backing mount is hidden. The public mount point is served by
+# rclone-proxy@%i.service, which adds offline cache access, pinned files and
+# suspend safety.
+
+[Unit]
+Description=rclone backing mount for rclone-proxy instance %i
+Documentation=https://github.com/shadowlord017/rclone-proxy#readme
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/rclone-proxy/%i.env
+
+# Wait until the remote answers before mounting. This fails fast when the
+# server is unreachable instead of hanging the start job.
+ExecStartPre=/usr/bin/mkdir -p ${BACKING_MOUNT}
+ExecStartPre=/usr/bin/bash -c 'exec /usr/bin/timeout 65 /usr/bin/rclone lsd "${REMOTE}" --config "${RCLONE_CONFIG}" --contimeout 2s --timeout 60s --retries 1 --low-level-retries 1 --log-level ERROR >/dev/null'
+
+ExecStart=/usr/bin/rclone mount ${REMOTE} ${BACKING_MOUNT} \
+    --config ${RCLONE_CONFIG} \
+    --cache-dir ${VFS_CACHE_ROOT} \
+    --vfs-cache-mode full \
+    --vfs-cache-max-size 50G \
+    --vfs-cache-min-free-space 5G \
+    --vfs-cache-max-age 168h \
+    --vfs-cache-poll-interval 5m \
+    --vfs-handle-caching 200ms \
+    --dir-cache-time 60m \
+    --attr-timeout 5s \
+    --contimeout 2s \
+    --timeout 60s \
+    --retries 1 \
+    --low-level-retries 1 \
+    --log-file %h/rclone-%i.log \
+    --log-level INFO
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=75s
+TimeoutStopSec=60s
+ExecStopPost=-fusermount -uz ${BACKING_MOUNT}
+
+[Install]
+WantedBy=default.target
