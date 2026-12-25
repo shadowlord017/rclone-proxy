@@ -108,6 +108,7 @@ func cmdDaemon(args []string) error {
 	fsFlags.DurationVar(&cfg.StatsInterval, "stats-interval", 5*time.Minute, "remote usage refresh interval")
 	fsFlags.DurationVar(&cfg.StatsTimeout, "stats-timeout", 10*time.Second, "rclone about timeout")
 	fsFlags.DurationVar(&cfg.ScanInterval, "scan-interval", 15*time.Second, "cache metadata rescan interval")
+	fsFlags.DurationVar(&cfg.StateSaveInterval, "state-save-interval", 2*time.Minute, "dirty state save interval")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}

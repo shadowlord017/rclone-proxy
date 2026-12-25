@@ -150,10 +150,16 @@ func (f *proxyFile) Release(ctx context.Context) syscall.Errno {
 		f.f = nil
 	}
 	if !f.offline {
-		if f.p.isPinned(f.rel) && f.p.isOnline() {
+		pinned := f.p.isPinned(f.rel)
+		if pinned && f.p.isOnline() {
 			f.p.refreshPinIfPinned(f.rel)
 		}
-		f.p.triggerScan()
+		// Read-only closes are common during application scans. The periodic
+		// scan picks up cache metadata changes without rescanning on every
+		// file close.
+		if f.writable || pinned {
+			f.p.triggerScan()
+		}
 	}
 	return 0
 }

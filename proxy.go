@@ -42,6 +42,7 @@ type Config struct {
 	BackingService     string
 	StatsInterval      time.Duration
 	StatsTimeout       time.Duration
+	StateSaveInterval  time.Duration
 }
 
 type DirMeta struct {
@@ -142,6 +143,9 @@ func NewProxy(cfg Config, logger *log.Logger) (*Proxy, error) {
 	}
 	if cfg.StatsTimeout <= 0 {
 		cfg.StatsTimeout = 10 * time.Second
+	}
+	if cfg.StateSaveInterval <= 0 {
+		cfg.StateSaveInterval = 2 * time.Minute
 	}
 	p := &Proxy{
 		cfg:         cfg,
@@ -290,19 +294,29 @@ func (p *Proxy) probeLoop() {
 	}
 }
 
+const minTriggeredScanGap = 5 * time.Second
+
 func (p *Proxy) scanLoop() {
 	t := time.NewTicker(p.cfg.ScanInterval)
 	defer t.Stop()
+	var lastScan time.Time
 	for {
 		select {
 		case <-p.stopCh:
 			return
 		case <-p.scanReq:
+			// File opens/releases can trigger scans in bursts. Coalesce them
+			// and let the periodic scan cover anything skipped here.
+			if !lastScan.IsZero() && time.Since(lastScan) < minTriggeredScanGap {
+				continue
+			}
 			p.scanCache()
 			p.scanPin()
+			lastScan = time.Now()
 		case <-t.C:
 			p.scanCache()
 			p.scanPin()
+			lastScan = time.Now()
 		}
 	}
 }
@@ -495,12 +509,26 @@ func (p *Proxy) scanCache() {
 		return nil
 	})
 	p.mu.Lock()
-	p.cacheFiles = cache
-	p.rebuildTreeLocked()
+	if !entriesEqual(p.cacheFiles, cache) {
+		p.cacheFiles = cache
+		p.rebuildTreeLocked()
+	}
 	p.mu.Unlock()
 	if p.syncPinnedFromCache(cache) {
 		p.scanPin()
 	}
+}
+
+func entriesEqual(a, b map[string]Entry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || v != w {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Proxy) syncPinnedFromCache(cache map[string]Entry) bool {
@@ -573,8 +601,10 @@ func (p *Proxy) scanPin() {
 		return nil
 	})
 	p.mu.Lock()
-	p.pinEntries = entries
-	p.rebuildTreeLocked()
+	if !entriesEqual(p.pinEntries, entries) {
+		p.pinEntries = entries
+		p.rebuildTreeLocked()
+	}
 	p.mu.Unlock()
 }
 
@@ -680,6 +710,71 @@ func (p *Proxy) rebuildTreeLocked() {
 	p.children = children
 }
 
+func (p *Proxy) ensureTreeRootLocked() Entry {
+	e, ok := p.tree[""]
+	if !ok {
+		e = Entry{Rel: "", IsDir: true, Mode: syscall.S_IFDIR | 0755, ModTime: time.Now()}
+		p.tree[""] = e
+	}
+	return e
+}
+
+func (p *Proxy) addTreeChildLocked(parent, name string) {
+	if name == "" || name == "." || name == "/" {
+		return
+	}
+	list := p.children[parent]
+	i := sort.SearchStrings(list, name)
+	if i < len(list) && list[i] == name {
+		return
+	}
+	list = append(list, "")
+	copy(list[i+1:], list[i:])
+	list[i] = name
+	p.children[parent] = list
+}
+
+// ensureTreeDirLocked adds rel and any missing ancestors to the offline tree
+// without rebuilding the whole tree. p.mu must be write-locked.
+func (p *Proxy) ensureTreeDirLocked(rel string) Entry {
+	if rel == "" {
+		return p.ensureTreeRootLocked()
+	}
+	if e, ok := p.tree[rel]; ok {
+		if !e.IsDir {
+			e.IsDir = true
+			e.Mode = syscall.S_IFDIR | 0755
+			e.Size = 0
+			p.tree[rel] = e
+		}
+		return p.tree[rel]
+	}
+	parent := path.Dir(rel)
+	if parent == "." {
+		parent = ""
+	}
+	p.ensureTreeDirLocked(parent)
+	e := Entry{Rel: rel, IsDir: true, Mode: syscall.S_IFDIR | 0755}
+	p.tree[rel] = e
+	p.addTreeChildLocked(parent, path.Base(rel))
+	return e
+}
+
+func (p *Proxy) setVisitedTreeLocked(rel string, dm DirMeta) {
+	e := p.ensureTreeDirLocked(rel)
+	e.Rel = rel
+	e.IsDir = true
+	if dm.Mode != 0 {
+		e.Mode = dm.Mode
+	} else if e.Mode == 0 {
+		e.Mode = syscall.S_IFDIR | 0755
+	}
+	if dm.ModTime != 0 {
+		e.ModTime = time.Unix(0, dm.ModTime)
+	}
+	p.tree[rel] = e
+}
+
 func (p *Proxy) recordVisitedDir(rel string, mode uint32, mod time.Time) {
 	rel, err := cleanRel(rel)
 	if err != nil || rel == "" {
@@ -703,7 +798,7 @@ func (p *Proxy) recordVisitedDir(rel string, mode uint32, mod time.Time) {
 	if changed {
 		p.visitedDirs[rel] = dm
 		p.stateDirty.Store(true)
-		p.rebuildTreeLocked()
+		p.setVisitedTreeLocked(rel, dm)
 	}
 	p.mu.Unlock()
 }
@@ -713,19 +808,21 @@ func (p *Proxy) recordVisitedDirs(rels []string) {
 		return
 	}
 	p.mu.Lock()
-	changed := false
+	var added []string
 	for _, rel := range rels {
 		if rel == "" {
 			continue
 		}
 		if _, ok := p.visitedDirs[rel]; !ok {
 			p.visitedDirs[rel] = DirMeta{}
-			changed = true
+			added = append(added, rel)
 		}
 	}
-	if changed {
+	if len(added) > 0 {
 		p.stateDirty.Store(true)
-		p.rebuildTreeLocked()
+		for _, rel := range added {
+			p.setVisitedTreeLocked(rel, DirMeta{})
+		}
 	}
 	p.mu.Unlock()
 }
@@ -819,7 +916,7 @@ func (p *Proxy) saveState() {
 	p.statsMu.RLock()
 	st.RemoteStats = p.remoteStats
 	p.statsMu.RUnlock()
-	data, err := json.MarshalIndent(st, "", "  ")
+	data, err := json.Marshal(st)
 	if err != nil {
 		return
 	}
@@ -834,7 +931,7 @@ func (p *Proxy) saveState() {
 }
 
 func (p *Proxy) stateLoop() {
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTicker(p.cfg.StateSaveInterval)
 	defer t.Stop()
 	for {
 		select {

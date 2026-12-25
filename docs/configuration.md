@@ -39,6 +39,7 @@ Optional:
 | `--stats-interval DURATION` | `5m` | Refresh interval for remote `about` statistics. |
 | `--stats-timeout DURATION` | `10s` | Timeout for one `rclone about` request. |
 | `--scan-interval DURATION` | `15s` | Interval for rescanning the VFS cache and pinned store. |
+| `--state-save-interval DURATION` | `2m` | Interval for writing dirty state (visited directories and cached quota) to disk. The state is also saved on shutdown. |
 
 All path flags are made absolute at startup. Instance names must be unique
 among running instances because they determine the descriptor file name and
