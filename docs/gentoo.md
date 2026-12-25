@@ -66,4 +66,18 @@ Copy the package directory into the overlay under `net-misc/rclone-proxy/`,
 including the ebuild, `metadata.xml` and a generated `Manifest`. Generate
 the manifest with `ebuild ... manifest` or `pkgdev manifest`, then install
 with `emerge net-misc/rclone-proxy`. Writing to a root-owned overlay
-directory needs appropriate privileges.
+directory needs appropriate privileges. No local copies of the tarballs are
+needed: Portage downloads both release assets from `SRC_URI` and verifies
+them against `Manifest`.
+
+The ebuild uses `KEYWORDS="~amd64"` because the package is not stabilized.
+On a stable `amd64` profile, accept the keyword for this package:
+
+```bash
+mkdir -p /etc/portage/package.accept_keywords
+echo 'net-misc/rclone-proxy ~amd64' > /etc/portage/package.accept_keywords/rclone-proxy
+```
+
+If an older local `Manifest` was generated from a different source tarball,
+regenerate it from the actual release assets (or let Portage refetch after
+removing stale files from `DISTDIR`).
