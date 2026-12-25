@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to package and publish (for example v0.1.0)
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build release assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Resolve tag and version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          case "$tag" in
+            v*) ;;
+            *) echo "Tag must start with v: $tag" >&2; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: go test -race ./...
+      - name: Build source tarball
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          git archive --format=tar.gz \
+            --prefix="rclone-proxy-${version}/" \
+            -o "rclone-proxy-${version}.tar.gz" HEAD
+      - name: Build vendor tarball
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          go mod vendor
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/rclone-proxy-${version}"
+          mv vendor "$stage/rclone-proxy-${version}/vendor"
+          tar --owner=0 --group=0 -C "$stage" \
+            -cJf "rclone-proxy-${version}-vendor.tar.xz" \
+            "rclone-proxy-${version}/vendor"
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          version="${{ steps.version.outputs.version }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "rclone-proxy-${version}.tar.gz" \
+              "rclone-proxy-${version}-vendor.tar.xz" \
+              --clobber
+          else
+            gh release create "$tag" \
+              "rclone-proxy-${version}.tar.gz" \
+              "rclone-proxy-${version}-vendor.tar.xz" \
+              --title "$tag" \
+              --generate-notes
+          fi
