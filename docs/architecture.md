@@ -20,15 +20,41 @@ The proxy keeps:
 
 - `cacheFiles`: files found by scanning the VFS cache metadata directory;
 - `pinEntries`: files and directories under `--pin-dir`;
-- `visitedDirs`: directories observed while online, persisted in the state
-  JSON;
-- `tree`/`children`: the merged offline-visible tree;
+- `cacheChildren`/`pinChildren`: direct-child indexes for those in-memory
+  maps;
+- a bbolt database with the visited-directory skeleton and cached remote
+  quota;
 - online/offline state, probe status, active remote operation counters and
   cached `rclone about` statistics.
 
 The cache scanner reads rclone's `vfsMeta` files to determine cached byte
 ranges (`Rs`) and whether a file is complete. The pin scanner mirrors the pin
-directory. Periodic scans refresh both.
+directory. Periodic scans refresh both. Offline `lookup` and `readdir` merge
+these maps with direct queries to the visited-directory database; the full
+merged tree is never materialized or persisted as one object.
+
+### Visited-directory store
+
+Visited directories are stored in `<state-file>` (bbolt, single file). Keys in
+the `children` bucket are `parent\x00name`, which gives an efficient prefix
+scan for direct children of any directory. Values hold optional mode and mtime
+(12 bytes). Ancestors of a recorded path are inserted automatically.
+
+Updates from FUSE lookup/readdir are deduplicated through a compact hash set of
+known paths and queued in a bounded in-memory buffer (32k entries / 8 MiB by
+default). A dedicated writer goroutine commits batches to bbolt (up to 4,096
+entries or once per second). If the queue fills, the producer asks for a flush
+and waits for the in-memory batch to be taken (backpressure) instead of growing
+without bound. On a write error the batch is dropped, the paths are removed
+from the known set so a later scan can retry them, the error is logged
+rate-limited, and online/cache/pin operation continues. Pending records are
+flushed on offline transition, manual offline, `PrepareForSleep(true)` and
+clean shutdown.
+
+A legacy JSON state file at this path is discarded. A corrupt bbolt file is
+renamed to `<state-file>.corrupt-<timestamp>` and recreated empty; offline
+mode then falls back to the VFS cache and pinned files until online scans
+repopulate the directory skeleton.
 
 ## Online mode
 
@@ -65,7 +91,7 @@ directory. Periodic scans refresh both.
   zero-filled by the page cache. Reads outside cached ranges fail or stop at
   the cached boundary.
 - `statfs` returns the last known remote total/used/free values from the
-  state file; local cache and pin usage is available through
+  state database; local cache and pin usage is available through
   `rclone-pin usage`.
 
 ## Pinning
@@ -76,7 +102,8 @@ directory. Periodic scans refresh both.
 - If a file is not complete in the cache, the proxy can download it through
   the backing mount and copy it into the pin store.
 - Pinning a directory walks all files and pins each one; offline pinning
-  only accepts files already complete in the cache.
+  accepts only files already complete in the cache and recreates the visited
+  directory skeleton from the state database.
 - rclone's cache eviction only touches its own `vfs/` and `vfsMeta/`
   directories, so pinned hard links keep the data alive.
 - A periodic scan and `rclone-pin sync` refresh pin links when a cached file

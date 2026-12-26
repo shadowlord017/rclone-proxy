@@ -88,7 +88,7 @@ func cmdDaemon(args []string) error {
 	fsFlags.StringVar(&cfg.CacheVFS, "cache-vfs", "", "rclone VFS data cache dir for this remote")
 	fsFlags.StringVar(&cfg.CacheMeta, "cache-meta", "", "rclone VFS metadata cache dir for this remote")
 	fsFlags.StringVar(&cfg.PinDir, "pin-dir", "", "directory for pinned (permanent) files")
-	fsFlags.StringVar(&cfg.StateFile, "state-file", "", "state file with visited directories")
+	fsFlags.StringVar(&cfg.StateFile, "state-file", "", "bbolt state database path for visited directories and cached quota")
 	fsFlags.StringVar(&cfg.Socket, "socket", "", "control unix socket (default: $XDG_RUNTIME_DIR/rclone-proxy/<instance>.sock)")
 	fsFlags.StringVar(&cfg.ProbeAddr, "probe", "", "TCP address to probe for remote availability (host:port)")
 	fsFlags.StringVar(&cfg.Instance, "instance", "", "instance name for logs, status, socket and discovery (default: base name of --mount)")
@@ -108,7 +108,6 @@ func cmdDaemon(args []string) error {
 	fsFlags.DurationVar(&cfg.StatsInterval, "stats-interval", 5*time.Minute, "remote usage refresh interval")
 	fsFlags.DurationVar(&cfg.StatsTimeout, "stats-timeout", 10*time.Second, "rclone about timeout")
 	fsFlags.DurationVar(&cfg.ScanInterval, "scan-interval", 15*time.Second, "cache metadata rescan interval")
-	fsFlags.DurationVar(&cfg.StateSaveInterval, "state-save-interval", 2*time.Minute, "dirty state save interval")
 	if err := fsFlags.Parse(args); err != nil {
 		return err
 	}
@@ -126,7 +125,7 @@ func cmdDaemon(args []string) error {
 		cfg.Socket = defaultSocketPath(cfg.Instance)
 	}
 	if cfg.StateFile == "" {
-		cfg.StateFile = cfg.Socket + ".state.json"
+		cfg.StateFile = cfg.Socket + ".state.db"
 	}
 	for _, p := range []*string{
 		&cfg.Mount, &cfg.Backing, &cfg.CacheVFS, &cfg.CacheMeta,

@@ -39,7 +39,7 @@ Set:
 - `CACHE_VFS` — `<VFS_CACHE_ROOT>/vfs/<remote>/<path>`;
 - `CACHE_META` — `<VFS_CACHE_ROOT>/vfsMeta/<remote>/<path>`;
 - `PIN_DIR` — pinned files directory;
-- `STATE_FILE` — state JSON path;
+- `STATE_FILE` — bbolt state database path (`*.db`);
 - `PROBE_ADDR` — `host:port` of the remote for availability probes.
 
 The cache paths must match the backing rclone's cache layout. See

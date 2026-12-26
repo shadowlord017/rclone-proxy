@@ -100,10 +100,15 @@ func (p *Proxy) refreshRemoteStats() {
 	if json.Unmarshal(out, &r) != nil || r.Total == 0 {
 		return
 	}
+	rs := &RemoteStats{Updated: time.Now().Unix(), Total: r.Total, Used: r.Used, Free: r.Free}
 	p.statsMu.Lock()
-	p.remoteStats = &RemoteStats{Updated: time.Now().Unix(), Total: r.Total, Used: r.Used, Free: r.Free}
+	p.remoteStats = rs
 	p.statsMu.Unlock()
-	p.stateDirty.Store(true)
+	if p.visited != nil {
+		if err := p.visited.SaveRemoteStats(rs); err != nil {
+			p.log.Printf("save remote stats: %v", err)
+		}
+	}
 }
 
 func (p *Proxy) fillStatfs(out *fuse.StatfsOut) {

@@ -50,7 +50,7 @@ func (p *Proxy) startSleepIntegration() {
 					p.updateOnline()
 					p.scanCache()
 					p.scanPin()
-					p.saveState()
+					_ = p.flushVisited(1500 * time.Millisecond)
 					if p.waitRemoteIdle(1500 * time.Millisecond) {
 						p.log.Printf("all remote operations finished before sleep")
 					} else {

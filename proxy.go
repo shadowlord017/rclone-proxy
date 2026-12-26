@@ -42,7 +42,6 @@ type Config struct {
 	BackingService     string
 	StatsInterval      time.Duration
 	StatsTimeout       time.Duration
-	StateSaveInterval  time.Duration
 }
 
 type DirMeta struct {
@@ -74,22 +73,16 @@ type vfsMeta struct {
 	Dirty   bool         `json:"Dirty"`
 }
 
-type savedState struct {
-	VisitedDirs map[string]DirMeta `json:"visited_dirs"`
-	RemoteStats *RemoteStats       `json:"remote_stats,omitempty"`
-}
-
 type Proxy struct {
 	cfg Config
 	log *log.Logger
 
-	mu          sync.RWMutex
-	visitedDirs map[string]DirMeta
-	cacheFiles  map[string]Entry
-	pinEntries  map[string]Entry
-	tree        map[string]Entry
-	children    map[string][]string
-	stateDirty  atomic.Bool
+	mu            sync.RWMutex
+	cacheFiles    map[string]Entry
+	pinEntries    map[string]Entry
+	cacheChildren map[string][]string
+	pinChildren   map[string][]string
+	visited       *visitedStore
 
 	forcedOffline  atomic.Bool
 	probeOK        atomic.Bool
@@ -144,21 +137,17 @@ func NewProxy(cfg Config, logger *log.Logger) (*Proxy, error) {
 	if cfg.StatsTimeout <= 0 {
 		cfg.StatsTimeout = 10 * time.Second
 	}
-	if cfg.StateSaveInterval <= 0 {
-		cfg.StateSaveInterval = 2 * time.Minute
-	}
 	p := &Proxy{
-		cfg:         cfg,
-		log:         logger,
-		visitedDirs: map[string]DirMeta{},
-		cacheFiles:  map[string]Entry{},
-		pinEntries:  map[string]Entry{},
-		tree:        map[string]Entry{},
-		children:    map[string][]string{},
-		remoteIdle:  make(chan struct{}),
-		scanReq:     make(chan struct{}, 1),
-		statsCh:     make(chan struct{}, 1),
-		stopCh:      make(chan struct{}),
+		cfg:           cfg,
+		log:           logger,
+		cacheFiles:    map[string]Entry{},
+		pinEntries:    map[string]Entry{},
+		cacheChildren: map[string][]string{},
+		pinChildren:   map[string][]string{},
+		remoteIdle:    make(chan struct{}),
+		scanReq:       make(chan struct{}, 1),
+		statsCh:       make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
 	}
 	close(p.remoteIdle)
 	if err := os.MkdirAll(cfg.PinDir, 0700); err != nil {
@@ -170,27 +159,59 @@ func NewProxy(cfg Config, logger *log.Logger) (*Proxy, error) {
 	if err := os.MkdirAll(filepath.Dir(cfg.Socket), 0700); err != nil {
 		return nil, err
 	}
-	p.loadState()
+	if st, err := openVisitedStore(cfg.StateFile, logger); err != nil {
+		logger.Printf("visited state disabled: %v", err)
+	} else {
+		p.visited = st
+		if rs, err := st.LoadRemoteStats(); err == nil && rs != nil {
+			p.statsMu.Lock()
+			p.remoteStats = rs
+			p.statsMu.Unlock()
+		} else if err != nil {
+			logger.Printf("cannot load remote stats: %v", err)
+		}
+	}
 	p.scanPin()
 	p.scanCache()
 	return p, nil
+}
+
+func (p *Proxy) closeVisited() {
+	if p.visited != nil {
+		p.visited.Close()
+	}
+}
+
+func (p *Proxy) flushVisited(timeout time.Duration) error {
+	if p.visited == nil {
+		return nil
+	}
+	if err := p.visited.Flush(timeout); err != nil {
+		p.log.Printf("flush visited state: %v", err)
+		return err
+	}
+	return nil
 }
 
 func (p *Proxy) isOnline() bool { return p.online.Load() }
 
 func (p *Proxy) updateOnline() bool {
 	now := !p.probeDown.Load() && p.backingMounted.Load() && !p.forcedOffline.Load()
-	prev := p.online.Swap(now)
+	prev := p.online.Load()
 	if now != prev {
 		if now {
+			p.online.Store(true)
 			p.log.Printf("going ONLINE (probe=%v backing_mounted=%v forced_offline=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load())
 			p.triggerScan()
 			p.triggerStats()
 		} else {
-			p.log.Printf("going OFFLINE (probe=%v backing_mounted=%v forced_offline=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load())
-			// Make sure everything already downloaded is visible offline.
+			// Persist the last visited delta and refresh local indexes before
+			// exposing offline mode to FUSE callers.
+			_ = p.flushVisited(1500 * time.Millisecond)
 			p.scanCache()
 			p.scanPin()
+			p.online.Store(false)
+			p.log.Printf("going OFFLINE (probe=%v backing_mounted=%v forced_offline=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load())
 		}
 	}
 	return now
@@ -511,7 +532,7 @@ func (p *Proxy) scanCache() {
 	p.mu.Lock()
 	if !entriesEqual(p.cacheFiles, cache) {
 		p.cacheFiles = cache
-		p.rebuildTreeLocked()
+		p.cacheChildren = buildChildIndex(cache)
 	}
 	p.mu.Unlock()
 	if p.syncPinnedFromCache(cache) {
@@ -603,345 +624,109 @@ func (p *Proxy) scanPin() {
 	p.mu.Lock()
 	if !entriesEqual(p.pinEntries, entries) {
 		p.pinEntries = entries
-		p.rebuildTreeLocked()
+		p.pinChildren = buildChildIndex(entries)
 	}
 	p.mu.Unlock()
 }
 
-func (p *Proxy) rebuildTreeLocked() {
-	tree := map[string]Entry{
-		"": {Rel: "", IsDir: true, Mode: syscall.S_IFDIR | 0755, ModTime: time.Now()},
-	}
-	var ensureDir func(string)
-	ensureDir = func(rel string) {
-		if rel == "" {
-			return
-		}
-		if _, ok := tree[rel]; ok {
-			return
-		}
-		parent := path.Dir(rel)
-		if parent == "." {
-			parent = ""
-		}
-		ensureDir(parent)
-		tree[rel] = Entry{Rel: rel, IsDir: true, Mode: syscall.S_IFDIR | 0755}
-	}
-	for rel, dm := range p.visitedDirs {
-		if rel == "" {
-			continue
-		}
-		parent := path.Dir(rel)
-		if parent == "." {
-			parent = ""
-		}
-		ensureDir(parent)
-		e := tree[rel]
-		e.Rel = rel
-		e.IsDir = true
-		e.Mode = syscall.S_IFDIR | 0755
-		if dm.Mode != 0 {
-			e.Mode = dm.Mode
-		}
-		if dm.ModTime != 0 {
-			e.ModTime = time.Unix(0, dm.ModTime)
-		}
-		tree[rel] = e
-	}
-	for rel, ce := range p.cacheFiles {
-		parent := path.Dir(rel)
-		if parent == "." {
-			parent = ""
-		}
-		ensureDir(parent)
-		tree[rel] = ce
-	}
-	for rel, pe := range p.pinEntries {
-		parent := path.Dir(rel)
-		if parent == "." {
-			parent = ""
-		}
-		ensureDir(parent)
-		if pe.IsDir {
-			e := tree[rel]
-			e.Rel = rel
-			e.IsDir = true
-			e.Mode = pe.Mode
-			if pe.ModTime.After(e.ModTime) || e.ModTime.IsZero() {
-				e.ModTime = pe.ModTime
-			}
-			e.Pinned = true
-			e.Cached = true
-			e.Complete = true
-			tree[rel] = e
-		} else {
-			e := tree[rel]
-			// Pinned copy is authoritative for offline reads.
-			e.Rel = rel
-			e.IsDir = false
-			e.Mode = pe.Mode
-			e.Size = pe.Size
-			if ce, ok := p.cacheFiles[rel]; ok && !ce.ModTime.IsZero() {
-				e.ModTime = ce.ModTime
-			} else {
-				e.ModTime = pe.ModTime
-			}
-			e.Cached = true
-			e.Complete = true
-			e.Pinned = true
-			tree[rel] = e
-		}
-	}
-	children := map[string][]string{}
-	for rel := range tree {
-		if rel == "" {
-			continue
-		}
-		parent := path.Dir(rel)
-		if parent == "." {
-			parent = ""
-		}
-		children[parent] = append(children[parent], path.Base(rel))
-	}
-	for k := range children {
-		sort.Strings(children[k])
-	}
-	p.tree = tree
-	p.children = children
-}
-
-func (p *Proxy) ensureTreeRootLocked() Entry {
-	e, ok := p.tree[""]
-	if !ok {
-		e = Entry{Rel: "", IsDir: true, Mode: syscall.S_IFDIR | 0755, ModTime: time.Now()}
-		p.tree[""] = e
-	}
-	return e
-}
-
-func (p *Proxy) addTreeChildLocked(parent, name string) {
-	if name == "" || name == "." || name == "/" {
-		return
-	}
-	list := p.children[parent]
-	i := sort.SearchStrings(list, name)
-	if i < len(list) && list[i] == name {
-		return
-	}
-	list = append(list, "")
-	copy(list[i+1:], list[i:])
-	list[i] = name
-	p.children[parent] = list
-}
-
-// ensureTreeDirLocked adds rel and any missing ancestors to the offline tree
-// without rebuilding the whole tree. p.mu must be write-locked.
-func (p *Proxy) ensureTreeDirLocked(rel string) Entry {
-	if rel == "" {
-		return p.ensureTreeRootLocked()
-	}
-	if e, ok := p.tree[rel]; ok {
-		if !e.IsDir {
-			e.IsDir = true
-			e.Mode = syscall.S_IFDIR | 0755
-			e.Size = 0
-			p.tree[rel] = e
-		}
-		return p.tree[rel]
-	}
-	parent := path.Dir(rel)
-	if parent == "." {
-		parent = ""
-	}
-	p.ensureTreeDirLocked(parent)
-	e := Entry{Rel: rel, IsDir: true, Mode: syscall.S_IFDIR | 0755}
-	p.tree[rel] = e
-	p.addTreeChildLocked(parent, path.Base(rel))
-	return e
-}
-
-func (p *Proxy) setVisitedTreeLocked(rel string, dm DirMeta) {
-	e := p.ensureTreeDirLocked(rel)
-	e.Rel = rel
-	e.IsDir = true
-	if dm.Mode != 0 {
-		e.Mode = dm.Mode
-	} else if e.Mode == 0 {
-		e.Mode = syscall.S_IFDIR | 0755
-	}
-	if dm.ModTime != 0 {
-		e.ModTime = time.Unix(0, dm.ModTime)
-	}
-	p.tree[rel] = e
-}
-
 func (p *Proxy) recordVisitedDir(rel string, mode uint32, mod time.Time) {
+	if p.visited == nil {
+		return
+	}
 	rel, err := cleanRel(rel)
 	if err != nil || rel == "" {
 		return
 	}
-	p.mu.Lock()
-	old, ok := p.visitedDirs[rel]
-	dm := old
-	changed := !ok
-	if mode != 0 && dm.Mode != mode {
+	dm := DirMeta{}
+	if mode != 0 {
 		dm.Mode = mode
-		changed = true
 	}
 	if !mod.IsZero() {
-		ns := mod.UnixNano()
-		if dm.ModTime != ns {
-			dm.ModTime = ns
-			changed = true
-		}
+		dm.ModTime = mod.UnixNano()
 	}
-	if changed {
-		p.visitedDirs[rel] = dm
-		p.stateDirty.Store(true)
-		p.setVisitedTreeLocked(rel, dm)
-	}
-	p.mu.Unlock()
+	p.visited.Record(rel, dm)
 }
 
 func (p *Proxy) recordVisitedDirs(rels []string) {
-	if len(rels) == 0 {
+	if p.visited == nil || len(rels) == 0 {
 		return
 	}
-	p.mu.Lock()
-	var added []string
+	clean := make([]string, 0, len(rels))
 	for _, rel := range rels {
-		if rel == "" {
+		r, err := cleanRel(rel)
+		if err != nil || r == "" {
 			continue
 		}
-		if _, ok := p.visitedDirs[rel]; !ok {
-			p.visitedDirs[rel] = DirMeta{}
-			added = append(added, rel)
-		}
+		clean = append(clean, r)
 	}
-	if len(added) > 0 {
-		p.stateDirty.Store(true)
-		for _, rel := range added {
-			p.setVisitedTreeLocked(rel, DirMeta{})
-		}
-	}
-	p.mu.Unlock()
+	p.visited.RecordMany(clean, nil)
 }
 
 func (p *Proxy) removeVisitedSubtree(rel string) {
-	if rel == "" {
+	if p.visited == nil {
 		return
 	}
-	p.mu.Lock()
-	changed := false
-	prefix := rel + "/"
-	for k := range p.visitedDirs {
-		if k == rel || strings.HasPrefix(k, prefix) {
-			delete(p.visitedDirs, k)
-			changed = true
-		}
+	if rel, err := cleanRel(rel); err == nil && rel != "" {
+		p.visited.RemoveSubtree(rel)
 	}
-	if changed {
-		p.stateDirty.Store(true)
-		p.rebuildTreeLocked()
-	}
-	p.mu.Unlock()
 }
 
 func (p *Proxy) renameVisitedSubtree(oldRel, newRel string) {
-	if oldRel == "" || oldRel == newRel {
+	if p.visited == nil {
 		return
 	}
-	p.mu.Lock()
-	changed := false
-	prefix := oldRel + "/"
-	updates := map[string]DirMeta{}
-	for k, v := range p.visitedDirs {
-		if k == oldRel || strings.HasPrefix(k, prefix) {
-			nk := newRel + strings.TrimPrefix(k, oldRel)
-			updates[nk] = v
-			delete(p.visitedDirs, k)
-			changed = true
-		}
+	oldRel, errOld := cleanRel(oldRel)
+	newRel, errNew := cleanRel(newRel)
+	if errOld == nil && errNew == nil {
+		p.visited.RenameSubtree(oldRel, newRel)
 	}
-	for k, v := range updates {
-		p.visitedDirs[k] = v
-	}
-	if changed {
-		p.stateDirty.Store(true)
-		p.rebuildTreeLocked()
-	}
-	p.mu.Unlock()
 }
 
 func (p *Proxy) offlineEntry(rel string) (Entry, bool) {
+	if rel == "" {
+		return Entry{Rel: "", IsDir: true, Mode: syscall.S_IFDIR | 0755}, true
+	}
 	p.mu.RLock()
-	e, ok := p.tree[rel]
+	pe, pinned := p.pinEntries[rel]
+	ce, cached := p.cacheFiles[rel]
 	p.mu.RUnlock()
-	if ok {
+
+	if pinned {
+		e := pe
 		e.Rel = rel
+		e.Cached = true
+		e.Complete = true
+		e.Pinned = true
+		if e.Mode == 0 {
+			if e.IsDir {
+				e.Mode = syscall.S_IFDIR | 0755
+			} else {
+				e.Mode = syscall.S_IFREG | 0644
+			}
+		}
+		if !e.IsDir && cached && !ce.ModTime.IsZero() {
+			e.ModTime = ce.ModTime
+		}
+		return e, true
 	}
-	return e, ok
-}
-
-func (p *Proxy) loadState() {
-	data, err := os.ReadFile(p.cfg.StateFile)
-	if err != nil {
-		return
+	if cached {
+		ce.Rel = rel
+		return ce, true
 	}
-	var st savedState
-	if err := json.Unmarshal(data, &st); err != nil {
-		p.log.Printf("cannot parse state file: %v", err)
-		return
-	}
-	if st.VisitedDirs != nil {
-		p.visitedDirs = st.VisitedDirs
-	}
-	if st.RemoteStats != nil {
-		p.statsMu.Lock()
-		p.remoteStats = st.RemoteStats
-		p.statsMu.Unlock()
-	}
-}
-
-func (p *Proxy) saveState() {
-	if !p.stateDirty.Swap(false) {
-		return
-	}
-	p.mu.RLock()
-	st := savedState{VisitedDirs: make(map[string]DirMeta, len(p.visitedDirs))}
-	for k, v := range p.visitedDirs {
-		st.VisitedDirs[k] = v
-	}
-	p.mu.RUnlock()
-	p.statsMu.RLock()
-	st.RemoteStats = p.remoteStats
-	p.statsMu.RUnlock()
-	data, err := json.Marshal(st)
-	if err != nil {
-		return
-	}
-	tmp := p.cfg.StateFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		p.log.Printf("save state: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, p.cfg.StateFile); err != nil {
-		p.log.Printf("save state rename: %v", err)
-	}
-}
-
-func (p *Proxy) stateLoop() {
-	t := time.NewTicker(p.cfg.StateSaveInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-p.stopCh:
-			p.saveState()
-			return
-		case <-t.C:
-			p.saveState()
+	if p.visited != nil {
+		if dm, ok := p.visited.LookupDir(rel); ok {
+			mode := dm.Mode
+			if mode == 0 {
+				mode = syscall.S_IFDIR | 0755
+			}
+			e := Entry{Rel: rel, IsDir: true, Mode: mode}
+			if dm.ModTime != 0 {
+				e.ModTime = time.Unix(0, dm.ModTime)
+			}
+			return e, true
 		}
 	}
+	return Entry{}, false
 }
 
 func (p *Proxy) entryFromStat(rel string, st *syscall.Stat_t) Entry {

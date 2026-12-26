@@ -133,8 +133,9 @@ proxy:
   Pin files are hard links to VFS cache files when both directories are on
   the same filesystem; keep them on the same filesystem when possible to
   avoid copying data.
-- `--state-file` stores visited directories and the last known remote size.
-  Default: `<socket>.state.json`.
+- `--state-file` is a bbolt database that stores the visited-directory
+  skeleton and the last known remote size. Default: `<socket>.state.db`.
+  Old JSON state files are discarded and rebuilt by online scans.
 
 Run `rclone-proxy daemon -h` for the full flag list.
 

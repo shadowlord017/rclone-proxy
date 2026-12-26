@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 )
 
 type ControlRequest struct {
@@ -63,7 +64,7 @@ func (p *Proxy) status() Status {
 		CacheFiles:     cacheN,
 		CacheComplete:  completeN,
 		PinnedEntries:  len(p.pinEntries),
-		VisitedDirs:    len(p.visitedDirs),
+		VisitedDirs:    int(p.visited.Count()),
 		CacheVFS:       p.cfg.CacheVFS,
 		CacheMeta:      p.cfg.CacheMeta,
 		PinDir:         p.cfg.PinDir,
@@ -105,9 +106,9 @@ func (p *Proxy) status() Status {
 func (p *Proxy) setForcedOffline(v bool) {
 	p.forcedOffline.Store(v)
 	if v {
+		_ = p.flushVisited(1500 * time.Millisecond)
 		p.scanCache()
 		p.scanPin()
-		p.saveState()
 	}
 	p.updateOnline()
 }

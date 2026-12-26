@@ -11,6 +11,7 @@ import (
 )
 
 func (p *Proxy) Run() error {
+	defer p.closeVisited()
 	if err := os.MkdirAll(p.cfg.Mount, 0755); err != nil {
 		return err
 	}
@@ -53,7 +54,6 @@ func (p *Proxy) Run() error {
 
 	go p.probeLoop()
 	go p.scanLoop()
-	go p.stateLoop()
 	go p.statsLoop()
 	p.startSleepIntegration()
 
@@ -62,7 +62,6 @@ func (p *Proxy) Run() error {
 	<-sigCh
 	p.log.Printf("shutting down")
 	close(p.stopCh)
-	p.saveState()
 	p.releaseInhibitor()
 	_ = server.Unmount()
 	server.Wait()

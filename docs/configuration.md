@@ -22,7 +22,7 @@ Optional:
 |---|---|---|
 | `--instance NAME` | base name of `--mount` | Instance label used in logs, status, default socket and discovery. Allowed characters: letters, digits, `-`, `_`, `.`. `--share` is a deprecated alias. |
 | `--socket PATH` | `$XDG_RUNTIME_DIR/rclone-proxy/<instance>.sock` | Control Unix socket. |
-| `--state-file PATH` | `<socket>.state.json` | JSON state with visited directories and cached remote quota. |
+| `--state-file PATH` | `<socket>.state.db` | bbolt database with the visited-directory index and cached remote quota. A legacy JSON file at this path is discarded and rebuilt online; a corrupt database is quarantined and recreated. |
 | `--probe HOST:PORT` | empty | TCP endpoint probed for remote availability. If empty, the probe is treated as always successful and only the backing mount is checked. |
 | `--probe-interval DURATION` | `2s` | Interval between probes. |
 | `--probe-timeout DURATION` | `3s` | Timeout of one probe. |
@@ -39,7 +39,6 @@ Optional:
 | `--stats-interval DURATION` | `5m` | Refresh interval for remote `about` statistics. |
 | `--stats-timeout DURATION` | `10s` | Timeout for one `rclone about` request. |
 | `--scan-interval DURATION` | `15s` | Interval for rescanning the VFS cache and pinned store. |
-| `--state-save-interval DURATION` | `2m` | Interval for writing dirty state (visited directories and cached quota) to disk. The state is also saved on shutdown. |
 
 All path flags are made absolute at startup. Instance names must be unique
 among running instances because they determine the descriptor file name and

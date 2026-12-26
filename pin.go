@@ -333,22 +333,29 @@ func (p *Proxy) pinOffline(rel string, sum *PinSummary) error {
 		}
 		return nil
 	}
-	// Directory: pin everything currently available in the offline tree.
-	p.mu.RLock()
+	// Directory: pin everything currently available in the offline view
+	// (visited directory skeleton plus completely cached files).
 	var dirs []string
+	if p.visited != nil {
+		_ = p.visited.WalkDirs(rel, false, func(d string, _ DirMeta) error {
+			dirs = append(dirs, d)
+			return nil
+		})
+	}
+	p.mu.RLock()
 	var files []Entry
 	prefix := rel + "/"
-	for k, v := range p.tree {
+	for k, v := range p.cacheFiles {
 		if !strings.HasPrefix(k, prefix) {
 			continue
 		}
-		if v.IsDir {
-			dirs = append(dirs, k)
-		} else {
-			files = append(files, v)
+		if _, pinned := p.pinEntries[k]; pinned {
+			continue
 		}
+		files = append(files, v)
 	}
 	p.mu.RUnlock()
+	sort.Slice(files, func(i, j int) bool { return files[i].Rel < files[j].Rel })
 	sort.Strings(dirs)
 	for _, d := range dirs {
 		if err := os.MkdirAll(p.pinPath(d), 0700); err != nil {

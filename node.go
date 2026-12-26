@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 
@@ -211,28 +212,54 @@ func (p *Proxy) readDir(rel string) ([]fuse.DirEntry, syscall.Errno) {
 			return nil, errno
 		}
 	}
+	if rel != "" {
+		e, ok := p.offlineEntry(rel)
+		if !ok {
+			return nil, syscall.ENOENT
+		}
+		if !e.IsDir {
+			return nil, syscall.ENOTDIR
+		}
+	}
+
+	modes := map[string]uint32{}
+	if p.visited != nil {
+		if names, err := p.visited.ListChildren(rel); err == nil {
+			for _, name := range names {
+				modes[name] = syscall.S_IFDIR
+			}
+		}
+	}
 	p.mu.RLock()
-	e, ok := p.tree[rel]
-	names := append([]string(nil), p.children[rel]...)
+	for _, name := range p.cacheChildren[rel] {
+		if ce, ok := p.cacheFiles[joinRel(rel, name)]; ok {
+			mode := uint32(syscall.S_IFREG)
+			if ce.IsDir {
+				mode = syscall.S_IFDIR
+			}
+			modes[name] = mode
+		}
+	}
+	for _, name := range p.pinChildren[rel] {
+		if pe, ok := p.pinEntries[joinRel(rel, name)]; ok {
+			mode := uint32(syscall.S_IFREG)
+			if pe.IsDir {
+				mode = syscall.S_IFDIR
+			}
+			modes[name] = mode
+		}
+	}
 	p.mu.RUnlock()
-	if !ok {
-		return nil, syscall.ENOENT
+
+	names := make([]string, 0, len(modes))
+	for name := range modes {
+		names = append(names, name)
 	}
-	if !e.IsDir {
-		return nil, syscall.ENOTDIR
-	}
+	sort.Strings(names)
 	out := make([]fuse.DirEntry, 0, len(names))
 	for _, name := range names {
 		childRel := joinRel(rel, name)
-		ce, ok := p.offlineEntry(childRel)
-		if !ok {
-			continue
-		}
-		mode := uint32(syscall.S_IFREG)
-		if ce.IsDir {
-			mode = syscall.S_IFDIR
-		}
-		out = append(out, fuse.DirEntry{Name: name, Mode: mode, Ino: hashPath(childRel)})
+		out = append(out, fuse.DirEntry{Name: name, Mode: modes[name], Ino: hashPath(childRel)})
 	}
 	return out, 0
 }
