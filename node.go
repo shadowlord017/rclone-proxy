@@ -231,6 +231,9 @@ func (p *Proxy) readDir(rel string) ([]fuse.DirEntry, syscall.Errno) {
 		}
 	}
 	p.mu.RLock()
+	for name := range p.derivedChildren[rel] {
+		modes[name] = syscall.S_IFDIR
+	}
 	for _, name := range p.cacheChildren[rel] {
 		if ce, ok := p.cacheFiles[joinRel(rel, name)]; ok {
 			mode := uint32(syscall.S_IFREG)

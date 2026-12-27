@@ -88,7 +88,9 @@ func cmdDaemon(args []string) error {
 	fsFlags.StringVar(&cfg.CacheVFS, "cache-vfs", "", "rclone VFS data cache dir for this remote")
 	fsFlags.StringVar(&cfg.CacheMeta, "cache-meta", "", "rclone VFS metadata cache dir for this remote")
 	fsFlags.StringVar(&cfg.PinDir, "pin-dir", "", "directory for pinned (permanent) files")
-	fsFlags.StringVar(&cfg.StateFile, "state-file", "", "bbolt state database path for visited directories and cached quota")
+	fsFlags.StringVar(&cfg.StateFile, "state-file", "", "bbolt database path for optional visited directories")
+	fsFlags.BoolVar(&cfg.Visited, "visited", false, "persist visited directories in the state database (optional)")
+	fsFlags.StringVar(&cfg.StatsFile, "stats-file", "", "small JSON file with cached remote quota for df")
 	fsFlags.StringVar(&cfg.Socket, "socket", "", "control unix socket (default: $XDG_RUNTIME_DIR/rclone-proxy/<instance>.sock)")
 	fsFlags.StringVar(&cfg.ProbeAddr, "probe", "", "TCP address to probe for remote availability (host:port)")
 	fsFlags.StringVar(&cfg.Instance, "instance", "", "instance name for logs, status, socket and discovery (default: base name of --mount)")
@@ -127,9 +129,14 @@ func cmdDaemon(args []string) error {
 	if cfg.StateFile == "" {
 		cfg.StateFile = cfg.Socket + ".state.db"
 	}
+	if cfg.StatsFile == "" {
+		base := strings.TrimSuffix(cfg.StateFile, ".db")
+		base = strings.TrimSuffix(base, ".json")
+		cfg.StatsFile = base + ".stats.json"
+	}
 	for _, p := range []*string{
 		&cfg.Mount, &cfg.Backing, &cfg.CacheVFS, &cfg.CacheMeta,
-		&cfg.PinDir, &cfg.Socket, &cfg.StateFile,
+		&cfg.PinDir, &cfg.Socket, &cfg.StateFile, &cfg.StatsFile,
 	} {
 		abs, err := filepath.Abs(*p)
 		if err != nil {

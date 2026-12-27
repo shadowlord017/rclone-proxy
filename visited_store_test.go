@@ -27,14 +27,16 @@ func testVisitedProxy(t *testing.T) *Proxy {
 		cfg: Config{
 			StateFile: filepath.Join(dir, "state.db"),
 		},
-		log:           logger,
-		cacheFiles:    map[string]Entry{},
-		pinEntries:    map[string]Entry{},
-		cacheChildren: map[string][]string{},
-		pinChildren:   map[string][]string{},
-		visited:       store,
-		stopCh:        make(chan struct{}),
-		remoteIdle:    make(chan struct{}),
+		log:             logger,
+		cacheFiles:      map[string]Entry{},
+		pinEntries:      map[string]Entry{},
+		cacheChildren:   map[string][]string{},
+		pinChildren:     map[string][]string{},
+		derivedDirs:     map[string]struct{}{},
+		derivedChildren: map[string]map[string]struct{}{},
+		visited:         store,
+		stopCh:          make(chan struct{}),
+		remoteIdle:      make(chan struct{}),
 	}
 	close(p.remoteIdle)
 	return p
@@ -254,14 +256,101 @@ func TestVisitedStoreQuarantinesCorruptAndLegacyJSON(t *testing.T) {
 	}
 }
 
-func TestVisitedStoreRemoteStats(t *testing.T) {
-	p := testVisitedProxy(t)
+func TestRemoteStatsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
 	want := &RemoteStats{Updated: 123, Total: 1000, Used: 400, Free: 600}
-	if err := p.visited.SaveRemoteStats(want); err != nil {
+	if err := saveRemoteStatsFile(path, want); err != nil {
 		t.Fatal(err)
 	}
-	got, err := p.visited.LoadRemoteStats()
+	got, err := loadRemoteStatsFile(path)
 	if err != nil || got == nil || *got != *want {
-		t.Fatalf("LoadRemoteStats = %+v, %v; want %+v", got, err, want)
+		t.Fatalf("loadRemoteStatsFile = %+v, %v; want %+v", got, err, want)
+	}
+	if missing, err := loadRemoteStatsFile(filepath.Join(t.TempDir(), "missing.json")); err != nil || missing != nil {
+		t.Fatalf("missing stats file = %+v, %v; want nil, nil", missing, err)
+	}
+}
+
+func refreshDerivedIndex(p *Proxy) {
+	p.cacheChildren = buildChildIndex(p.cacheFiles)
+	p.pinChildren = buildChildIndex(p.pinEntries)
+	p.derivedDirs, p.derivedChildren = buildDerivedIndex(p.cacheFiles, p.pinEntries)
+}
+
+func TestOfflineViewWithoutVisitedUsesCacheAndPin(t *testing.T) {
+	p := &Proxy{
+		log:             log.New(io.Discard, "", 0),
+		cacheFiles:      map[string]Entry{},
+		pinEntries:      map[string]Entry{},
+		cacheChildren:   map[string][]string{},
+		pinChildren:     map[string][]string{},
+		derivedDirs:     map[string]struct{}{},
+		derivedChildren: map[string]map[string]struct{}{},
+		stopCh:          make(chan struct{}),
+		remoteIdle:      make(chan struct{}),
+	}
+	close(p.remoteIdle)
+	p.online.Store(false)
+	p.cacheFiles["Photo/2026/cached.jpg"] = Entry{Rel: "Photo/2026/cached.jpg", Mode: syscall.S_IFREG | 0644, Size: 10, Cached: true, Complete: true}
+	p.pinEntries["Docs/pin.txt"] = Entry{Rel: "Docs/pin.txt", Mode: syscall.S_IFREG | 0644, Size: 3, Pinned: true}
+	refreshDerivedIndex(p)
+
+	root, errno := p.readDir("")
+	if errno != 0 {
+		t.Fatalf("readDir(root) errno=%v", errno)
+	}
+	if got, want := dirNames(root), []string{"Docs", "Photo"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("root entries = %v, want %v (derived dirs)", got, want)
+	}
+	photo, errno := p.readDir("Photo")
+	if errno != 0 || !reflect.DeepEqual(dirNames(photo), []string{"2026"}) {
+		t.Fatalf("readDir(Photo) = %v errno=%v, want [2026]", dirNames(photo), errno)
+	}
+	year, errno := p.readDir("Photo/2026")
+	if errno != 0 || !reflect.DeepEqual(dirNames(year), []string{"cached.jpg"}) {
+		t.Fatalf("readDir(Photo/2026) = %v errno=%v, want [cached.jpg]", dirNames(year), errno)
+	}
+	docs, errno := p.readDir("Docs")
+	if errno != 0 || !reflect.DeepEqual(dirNames(docs), []string{"pin.txt"}) {
+		t.Fatalf("readDir(Docs) = %v errno=%v, want [pin.txt]", dirNames(docs), errno)
+	}
+	if e, ok := p.offlineEntry("Photo/2026"); !ok || !e.IsDir {
+		t.Fatalf("offlineEntry(Photo/2026) = %+v, %v; want derived dir", e, ok)
+	}
+	if e, ok := p.offlineEntry("Photo/2026/cached.jpg"); !ok || e.IsDir || !e.Cached {
+		t.Fatalf("offlineEntry(cached) = %+v, %v", e, ok)
+	}
+	if _, ok := p.offlineEntry("Empty/never/cached"); ok {
+		t.Fatal("unexpected offline entry for directory with no cache/pin entries")
+	}
+	if _, errno := p.readDir("Empty"); errno != syscall.ENOENT {
+		t.Fatalf("readDir(Empty) errno=%v, want ENOENT", errno)
+	}
+}
+
+func TestNewProxyVisitedDisabledDoesNotCreateStateFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{
+		Mount:     filepath.Join(dir, "mnt"),
+		Backing:   filepath.Join(dir, "backing"),
+		CacheVFS:  filepath.Join(dir, "vfs"),
+		CacheMeta: filepath.Join(dir, "vfsMeta"),
+		PinDir:    filepath.Join(dir, "pinned"),
+		StateFile: filepath.Join(dir, "state.db"),
+		StatsFile: filepath.Join(dir, "stats.json"),
+		Socket:    filepath.Join(dir, "run", "proxy.sock"),
+		Instance:  "test",
+		Visited:   false,
+	}
+	p, err := NewProxy(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewProxy: %v", err)
+	}
+	defer p.closeVisited()
+	if _, err := os.Stat(cfg.StateFile); !os.IsNotExist(err) {
+		t.Fatalf("state database created with --visited=false: %v", err)
+	}
+	if p.visited != nil {
+		t.Fatal("visited store opened with --visited=false")
 	}
 }

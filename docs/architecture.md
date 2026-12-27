@@ -22,23 +22,32 @@ The proxy keeps:
 - `pinEntries`: files and directories under `--pin-dir`;
 - `cacheChildren`/`pinChildren`: direct-child indexes for those in-memory
   maps;
-- a bbolt database with the visited-directory skeleton and cached remote
-  quota;
+- `derivedDirs`/`derivedChildren`: implicit parent directories synthesized
+  from cached and pinned paths;
+- an optional bbolt database with the visited-directory skeleton
+  (`--visited`, disabled by default);
+- a small separate JSON file with cached remote quota for `df`;
 - online/offline state, probe status, active remote operation counters and
   cached `rclone about` statistics.
 
 The cache scanner reads rclone's `vfsMeta` files to determine cached byte
 ranges (`Rs`) and whether a file is complete. The pin scanner mirrors the pin
 directory. Periodic scans refresh both. Offline `lookup` and `readdir` merge
-these maps with direct queries to the visited-directory database; the full
-merged tree is never materialized or persisted as one object.
+these maps with the implicit parent directories, and with the optional
+visited-directory database when enabled; the full merged tree is never
+materialized or persisted as one object.
 
-### Visited-directory store
+### Visited-directory store (optional)
 
-Visited directories are stored in `<state-file>` (bbolt, single file). Keys in
-the `children` bucket are `parent\x00name`, which gives an efficient prefix
-scan for direct children of any directory. Values hold optional mode and mtime
-(12 bytes). Ancestors of a recorded path are inserted automatically.
+With `--visited=false` (the default) no state database is opened or created.
+Offline listings contain only cached and pinned entries plus the parent
+directories required to reach them.
+
+With `--visited=true`, visited directories are stored in `<state-file>`
+(bbolt, single file). Keys in the `children` bucket are `parent\x00name`,
+which gives an efficient prefix scan for direct children of any directory.
+Values hold optional mode and mtime (12 bytes). Ancestors of a recorded path
+are inserted automatically.
 
 Updates from FUSE lookup/readdir are deduplicated through a compact hash set of
 known paths and queued in a bounded in-memory buffer (32k entries / 8 MiB by
@@ -82,7 +91,8 @@ repopulate the directory skeleton.
 - The visible tree contains:
   - everything present in rclone's VFS cache metadata;
   - pinned files and directories;
-  - directories visited while online.
+  - parent directories synthesized from cached/pinned paths;
+  - with `--visited=true`, also directories observed while online.
 - Files that are neither cached nor pinned are absent from listings and
   return `ENOENT` immediately.
 - All mutations fail with `EROFS`.
@@ -91,7 +101,7 @@ repopulate the directory skeleton.
   zero-filled by the page cache. Reads outside cached ranges fail or stop at
   the cached boundary.
 - `statfs` returns the last known remote total/used/free values from the
-  state database; local cache and pin usage is available through
+  small stats file; local cache and pin usage is available through
   `rclone-pin usage`.
 
 ## Pinning
@@ -102,8 +112,8 @@ repopulate the directory skeleton.
 - If a file is not complete in the cache, the proxy can download it through
   the backing mount and copy it into the pin store.
 - Pinning a directory walks all files and pins each one; offline pinning
-  accepts only files already complete in the cache and recreates the visited
-  directory skeleton from the state database.
+  accepts only files already complete in the cache. With `--visited=true` it
+  also recreates the visited directory skeleton from the state database.
 - rclone's cache eviction only touches its own `vfs/` and `vfsMeta/`
   directories, so pinned hard links keep the data alive.
 - A periodic scan and `rclone-pin sync` refresh pin links when a cached file

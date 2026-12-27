@@ -104,10 +104,8 @@ func (p *Proxy) refreshRemoteStats() {
 	p.statsMu.Lock()
 	p.remoteStats = rs
 	p.statsMu.Unlock()
-	if p.visited != nil {
-		if err := p.visited.SaveRemoteStats(rs); err != nil {
-			p.log.Printf("save remote stats: %v", err)
-		}
+	if err := saveRemoteStatsFile(p.cfg.StatsFile, rs); err != nil {
+		p.log.Printf("save remote stats: %v", err)
 	}
 }
 

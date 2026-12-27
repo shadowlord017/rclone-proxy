@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -22,7 +21,6 @@ const (
 	childrenBucket  = "children"
 	metaBucket      = "meta"
 	schemaKey       = "schema"
-	statsKey        = "remote_stats"
 	schemaVersion   = "1"
 	dirMetaSize     = 12
 	visitedBatchEnt = 4096
@@ -744,53 +742,34 @@ func (s *visitedStore) RenameSubtree(oldRel, newRel string) {
 	s.mu.Unlock()
 }
 
-func (s *visitedStore) SaveRemoteStats(rs *RemoteStats) error {
-	if s == nil || rs == nil {
-		return nil
-	}
-	data, err := json.Marshal(rs)
-	if err != nil {
-		return err
-	}
-	err = s.db.Update(func(tx *bolt.Tx) error {
-		mb := tx.Bucket([]byte(metaBucket))
-		if mb == nil {
-			return fmt.Errorf("missing %s bucket", metaBucket)
+// buildDerivedIndex builds the implicit directory skeleton from cached and
+// pinned paths. It is always needed for ancestors of cached/pinned entries,
+// and is the only offline directory source when visited state is disabled.
+func buildDerivedIndex(cache, pin map[string]Entry) (map[string]struct{}, map[string]map[string]struct{}) {
+	dirs := map[string]struct{}{}
+	children := map[string]map[string]struct{}{}
+	addAncestors := func(rel string) {
+		for d := path.Dir(rel); d != "." && d != "" && d != "/"; d = path.Dir(d) {
+			dirs[d] = struct{}{}
+			parent := path.Dir(d)
+			if parent == "." {
+				parent = ""
+			}
+			m := children[parent]
+			if m == nil {
+				m = map[string]struct{}{}
+				children[parent] = m
+			}
+			m[path.Base(d)] = struct{}{}
 		}
-		return mb.Put([]byte(statsKey), data)
-	})
-	if err != nil {
-		s.reportError(err)
 	}
-	return err
-}
-
-func (s *visitedStore) LoadRemoteStats() (*RemoteStats, error) {
-	if s == nil {
-		return nil, nil
+	for rel := range cache {
+		addAncestors(rel)
 	}
-	var rs *RemoteStats
-	err := s.db.View(func(tx *bolt.Tx) error {
-		mb := tx.Bucket([]byte(metaBucket))
-		if mb == nil {
-			return nil
-		}
-		v := mb.Get([]byte(statsKey))
-		if v == nil {
-			return nil
-		}
-		var out RemoteStats
-		if err := json.Unmarshal(v, &out); err != nil {
-			return err
-		}
-		rs = &out
-		return nil
-	})
-	if err != nil {
-		s.reportError(err)
-		return nil, err
+	for rel := range pin {
+		addAncestors(rel)
 	}
-	return rs, nil
+	return dirs, children
 }
 
 // buildChildIndex maps each parent path to its sorted direct child names.

@@ -22,7 +22,9 @@ Optional:
 |---|---|---|
 | `--instance NAME` | base name of `--mount` | Instance label used in logs, status, default socket and discovery. Allowed characters: letters, digits, `-`, `_`, `.`. `--share` is a deprecated alias. |
 | `--socket PATH` | `$XDG_RUNTIME_DIR/rclone-proxy/<instance>.sock` | Control Unix socket. |
-| `--state-file PATH` | `<socket>.state.db` | bbolt database with the visited-directory index and cached remote quota. A legacy JSON file at this path is discarded and rebuilt online; a corrupt database is quarantined and recreated. |
+| `--visited` | false | Enable the optional persisted visited-directory skeleton. When disabled, no bbolt database is opened or created; offline directories are synthesized from cached and pinned paths. |
+| `--state-file PATH` | `<socket>.state.db` | bbolt database for the optional visited-directory index (used only with `--visited`). A legacy JSON file at this path is discarded; a corrupt database is quarantined and recreated. |
+| `--stats-file PATH` | `<state-file base>.stats.json` | Small JSON file caching the last known remote quota for `df`. Independent of `--visited`. |
 | `--probe HOST:PORT` | empty | TCP endpoint probed for remote availability. If empty, the probe is treated as always successful and only the backing mount is checked. |
 | `--probe-interval DURATION` | `2s` | Interval between probes. |
 | `--probe-timeout DURATION` | `3s` | Timeout of one probe. |
@@ -67,8 +69,8 @@ rclone --cache-dir /var/cache/rclone/user
 If the layout differs (for example, rclone changed its cache layout or a
 custom wrapper places data elsewhere), pass the real paths explicitly.
 
-`--pin-dir` and `--state-file` are independent of rclone and should be on
-persistent storage. Pin files are hard links to VFS cache files when both
+`--pin-dir`, `--state-file` and `--stats-file` are independent of rclone and
+should be on persistent storage. Pin files are hard links to VFS cache files when both
 directories are on the same filesystem; keep `--pin-dir` on the same
 filesystem as `--cache-vfs` when possible to avoid copying data.
 

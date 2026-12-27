@@ -24,6 +24,8 @@ type Config struct {
 	CacheMeta          string
 	PinDir             string
 	StateFile          string
+	StatsFile          string
+	Visited            bool
 	Socket             string
 	ProbeAddr          string
 	Instance           string
@@ -77,12 +79,14 @@ type Proxy struct {
 	cfg Config
 	log *log.Logger
 
-	mu            sync.RWMutex
-	cacheFiles    map[string]Entry
-	pinEntries    map[string]Entry
-	cacheChildren map[string][]string
-	pinChildren   map[string][]string
-	visited       *visitedStore
+	mu              sync.RWMutex
+	cacheFiles      map[string]Entry
+	pinEntries      map[string]Entry
+	cacheChildren   map[string][]string
+	pinChildren     map[string][]string
+	derivedDirs     map[string]struct{}
+	derivedChildren map[string]map[string]struct{}
+	visited         *visitedStore
 
 	forcedOffline  atomic.Bool
 	probeOK        atomic.Bool
@@ -138,38 +142,46 @@ func NewProxy(cfg Config, logger *log.Logger) (*Proxy, error) {
 		cfg.StatsTimeout = 10 * time.Second
 	}
 	p := &Proxy{
-		cfg:           cfg,
-		log:           logger,
-		cacheFiles:    map[string]Entry{},
-		pinEntries:    map[string]Entry{},
-		cacheChildren: map[string][]string{},
-		pinChildren:   map[string][]string{},
-		remoteIdle:    make(chan struct{}),
-		scanReq:       make(chan struct{}, 1),
-		statsCh:       make(chan struct{}, 1),
-		stopCh:        make(chan struct{}),
+		cfg:             cfg,
+		log:             logger,
+		cacheFiles:      map[string]Entry{},
+		pinEntries:      map[string]Entry{},
+		cacheChildren:   map[string][]string{},
+		pinChildren:     map[string][]string{},
+		derivedDirs:     map[string]struct{}{},
+		derivedChildren: map[string]map[string]struct{}{},
+		remoteIdle:      make(chan struct{}),
+		scanReq:         make(chan struct{}, 1),
+		statsCh:         make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
 	}
 	close(p.remoteIdle)
 	if err := os.MkdirAll(cfg.PinDir, 0700); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0700); err != nil {
-		return nil, err
+	if cfg.StatsFile != "" {
+		if err := os.MkdirAll(filepath.Dir(cfg.StatsFile), 0700); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.Socket), 0700); err != nil {
 		return nil, err
 	}
-	if st, err := openVisitedStore(cfg.StateFile, logger); err != nil {
-		logger.Printf("visited state disabled: %v", err)
-	} else {
-		p.visited = st
-		if rs, err := st.LoadRemoteStats(); err == nil && rs != nil {
-			p.statsMu.Lock()
-			p.remoteStats = rs
-			p.statsMu.Unlock()
-		} else if err != nil {
-			logger.Printf("cannot load remote stats: %v", err)
+	if cfg.Visited {
+		if err := os.MkdirAll(filepath.Dir(cfg.StateFile), 0700); err != nil {
+			return nil, err
 		}
+		if st, err := openVisitedStore(cfg.StateFile, logger); err != nil {
+			logger.Printf("visited state disabled: %v", err)
+		} else {
+			p.visited = st
+			logger.Printf("visited directory state enabled: %s", cfg.StateFile)
+		}
+	}
+	if rs, err := loadRemoteStatsFile(cfg.StatsFile); err != nil {
+		logger.Printf("cannot load remote stats: %v", err)
+	} else if rs != nil {
+		p.remoteStats = rs
 	}
 	p.scanPin()
 	p.scanCache()
@@ -533,6 +545,7 @@ func (p *Proxy) scanCache() {
 	if !entriesEqual(p.cacheFiles, cache) {
 		p.cacheFiles = cache
 		p.cacheChildren = buildChildIndex(cache)
+		p.derivedDirs, p.derivedChildren = buildDerivedIndex(p.cacheFiles, p.pinEntries)
 	}
 	p.mu.Unlock()
 	if p.syncPinnedFromCache(cache) {
@@ -625,6 +638,7 @@ func (p *Proxy) scanPin() {
 	if !entriesEqual(p.pinEntries, entries) {
 		p.pinEntries = entries
 		p.pinChildren = buildChildIndex(entries)
+		p.derivedDirs, p.derivedChildren = buildDerivedIndex(p.cacheFiles, p.pinEntries)
 	}
 	p.mu.Unlock()
 }
@@ -712,6 +726,12 @@ func (p *Proxy) offlineEntry(rel string) (Entry, bool) {
 	if cached {
 		ce.Rel = rel
 		return ce, true
+	}
+	p.mu.RLock()
+	_, derived := p.derivedDirs[rel]
+	p.mu.RUnlock()
+	if derived {
+		return Entry{Rel: rel, IsDir: true, Mode: syscall.S_IFDIR | 0755}, true
 	}
 	if p.visited != nil {
 		if dm, ok := p.visited.LookupDir(rel); ok {

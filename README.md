@@ -133,9 +133,12 @@ proxy:
   Pin files are hard links to VFS cache files when both directories are on
   the same filesystem; keep them on the same filesystem when possible to
   avoid copying data.
-- `--state-file` is a bbolt database that stores the visited-directory
-  skeleton and the last known remote size. Default: `<socket>.state.db`.
-  Old JSON state files are discarded and rebuilt by online scans.
+- `--state-file` is a bbolt database for the optional visited-directory
+  skeleton and is only opened with `--visited` (default: disabled, no
+  database file is created). Default path: `<socket>.state.db`.
+- `--stats-file` is a small JSON file with the last known remote quota used
+  by `df`; default: the state path with `.stats.json` appended. It is
+  independent of visited-directory persistence.
 
 Run `rclone-proxy daemon -h` for the full flag list.
 
@@ -212,8 +215,9 @@ rclone-pin pin --socket /run/user/1000/rclone-proxy/private.sock Docs/important.
 ### Offline mode
 
 - No network operations are performed.
-- `readdir`/`ls` show cached files, pinned files and directories visited
-  while online.
+- `readdir`/`ls` show cached files, pinned files, the parent directories
+  needed to reach them, and — only with `--visited=true` — directories
+  previously observed online.
 - Unreachable files are not listed and return `ENOENT` immediately.
 - Writes are rejected with `EROFS`; offline mode is intentionally read-only.
 - Partially cached files expose only cached ranges; direct I/O is used so

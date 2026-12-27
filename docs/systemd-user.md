@@ -39,7 +39,7 @@ Set:
 - `CACHE_VFS` — `<VFS_CACHE_ROOT>/vfs/<remote>/<path>`;
 - `CACHE_META` — `<VFS_CACHE_ROOT>/vfsMeta/<remote>/<path>`;
 - `PIN_DIR` — pinned files directory;
-- `STATE_FILE` — bbolt state database path (`*.db`);
+- `STATE_FILE` — optional bbolt visited-directory database path (`*.db`), used only if the unit also passes `--visited`; the small `df` quota cache defaults to `<state-file base>.stats.json` (override with `--stats-file`);
 - `PROBE_ADDR` — `host:port` of the remote for availability probes.
 
 The cache paths must match the backing rclone's cache layout. See
