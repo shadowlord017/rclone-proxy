@@ -144,6 +144,9 @@ func (f *proxyFile) Release(ctx context.Context) syscall.Errno {
 		return 0
 	}
 	f.released = true
+	if f.writable {
+		f.p.openWritable.Add(-1)
+	}
 	f.relMu.Unlock()
 	if f.f != nil {
 		_ = f.f.Close()

@@ -109,6 +109,7 @@ func (p *Proxy) lookupEntry(rel string) (Entry, syscall.Errno) {
 		}
 		return Entry{Rel: "", IsDir: true, Mode: syscall.S_IFDIR | 0755}, 0
 	}
+	p.waitForBackingRecovery()
 	if p.isOnline() {
 		e, errno := retryOnline(p, "lookup "+rel, func() (Entry, syscall.Errno) {
 			done := p.beginRemote()
@@ -182,6 +183,7 @@ func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 }
 
 func (p *Proxy) readDir(rel string) ([]fuse.DirEntry, syscall.Errno) {
+	p.waitForBackingRecovery()
 	if p.isOnline() {
 		out, errno := retryOnline(p, "readdir "+rel, func() ([]fuse.DirEntry, syscall.Errno) {
 			done := p.beginRemote()
@@ -272,15 +274,17 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	writable := flags&(syscall.O_WRONLY|syscall.O_RDWR|syscall.O_TRUNC|syscall.O_APPEND) != 0
 	p := n.p
 	if writable {
-		if !p.isOnline() {
-			return nil, 0, syscall.EROFS
+		if errno := p.prepareMutation(); errno != 0 {
+			return nil, 0, errno
 		}
 		f, errno := p.openOnline(rel, flags, true)
 		if errno != 0 {
 			return nil, 0, errno
 		}
+		p.openWritable.Add(1)
 		return &proxyFile{p: p, rel: rel, f: f, writable: true}, 0, 0
 	}
+	p.waitForBackingRecovery()
 	if p.isOnline() {
 		f, errno := p.openOnline(rel, flags, false)
 		if errno == 0 {
@@ -353,8 +357,8 @@ func (p *Proxy) openOffline(rel string) (fs.FileHandle, syscall.Errno) {
 
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
 	p := n.p
-	if !p.isOnline() {
-		return nil, nil, 0, syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return nil, nil, 0, errno
 	}
 	parentRel := n.relPath()
 	rel := joinRel(parentRel, name)
@@ -384,13 +388,14 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	p.fillEntryOut(out, rel, e)
 	child := &Node{p: p}
 	ino := n.NewInode(ctx, child, p.stableAttr(e))
+	p.openWritable.Add(1)
 	return ino, &proxyFile{p: p, rel: rel, f: f, writable: true}, 0, 0
 }
 
 func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p := n.p
-	if !p.isOnline() {
-		return nil, syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return nil, errno
 	}
 	parentRel := n.relPath()
 	rel := joinRel(parentRel, name)
@@ -419,11 +424,11 @@ func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.En
 
 func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 	p := n.p
-	if !p.isOnline() {
-		return syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return errno
 	}
 	rel := joinRel(n.relPath(), name)
-	errno := retryVoid(p, "unlink "+rel, func() syscall.Errno {
+	errno := retryVoidNoRecover(p, "unlink "+rel, func() syscall.Errno {
 		done := p.beginRemote()
 		defer done()
 		return errnoOf(syscall.Unlink(p.backingPath(rel)))
@@ -439,11 +444,11 @@ func (n *Node) Unlink(ctx context.Context, name string) syscall.Errno {
 
 func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 	p := n.p
-	if !p.isOnline() {
-		return syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return errno
 	}
 	rel := joinRel(n.relPath(), name)
-	errno := retryVoid(p, "rmdir "+rel, func() syscall.Errno {
+	errno := retryVoidNoRecover(p, "rmdir "+rel, func() syscall.Errno {
 		done := p.beginRemote()
 		defer done()
 		return errnoOf(syscall.Rmdir(p.backingPath(rel)))
@@ -459,8 +464,8 @@ func (n *Node) Rmdir(ctx context.Context, name string) syscall.Errno {
 
 func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
 	p := n.p
-	if !p.isOnline() {
-		return syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return errno
 	}
 	np, ok := newParent.(*Node)
 	if !ok || np.p != p {
@@ -468,7 +473,7 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	}
 	oldRel := joinRel(n.relPath(), name)
 	newRel := joinRel(np.relPath(), newName)
-	errno := retryVoid(p, "rename "+oldRel+" -> "+newRel, func() syscall.Errno {
+	errno := retryVoidNoRecover(p, "rename "+oldRel+" -> "+newRel, func() syscall.Errno {
 		done := p.beginRemote()
 		defer done()
 		if flags == 0 {
@@ -492,8 +497,8 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 
 func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	p := n.p
-	if !p.isOnline() {
-		return syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return errno
 	}
 	rel := n.relPath()
 	if pf, ok := f.(*proxyFile); ok && pf != nil {
@@ -563,8 +568,8 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 
 func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
 	p := n.p
-	if !p.isOnline() {
-		return nil, syscall.EROFS
+	if errno := p.prepareMutation(); errno != 0 {
+		return nil, errno
 	}
 	rel := joinRel(n.relPath(), name)
 	var st syscall.Stat_t
@@ -589,6 +594,7 @@ func (n *Node) Symlink(ctx context.Context, target, name string, out *fuse.Entry
 
 func (n *Node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	p := n.p
+	p.waitForBackingRecovery()
 	if !p.isOnline() {
 		return nil, syscall.ENOENT
 	}

@@ -18,9 +18,12 @@ cache (fast access to slow remotes, cached writes) and adds:
   user processes, waits for in-flight remote operations (restarting the
   backing service if necessary), and returns to online after resume. The
   public mount point stays mounted across suspend.
-- **Recovery from a wedged SMB session.** If the backing rclone returns a fast
-  I/O error while the remote is reachable and the backing mount is alive, the
-  proxy restarts the backing service and retries.
+- **Recovery from a wedged SMB session.** If the backing rclone returns a
+  sustained fast I/O error while the remote is reachable and the backing mount
+  is alive, the proxy restarts the backing service and retries. Transient
+  errors such as an SMB sharing violation during `rename` are retried first,
+  and the backing service is not restarted while writable file handles are
+  open.
 - **Accurate `df`.** The proxy refreshes filesystem totals through
   `rclone about` and caches the last known values for offline use.
 
@@ -208,9 +211,15 @@ rclone-pin pin --socket /run/user/1000/rclone-proxy/private.sock Docs/important.
   so a slow-to-wake disk or remote can complete the request. If the budget
   is exhausted, the operation returns `EIO` instead of an empty or partial
   listing.
-- The proxy transitions to offline only after sustained probe failure
+- While the backing mount is temporarily missing (for example during a backing
+  service restart) but the remote probe is still up and offline was not
+  forced, writes and opens wait for the backing mount to return instead of
+  failing immediately with `EROFS`/`ENETDOWN`.
+- Hard offline mode (read-only cached view with immediate `EROFS`/`ENETDOWN`
+  for mutations) is entered after sustained probe failure
   (`--probe-failures`, default 3), a manual `offline` command, or
-  `PrepareForSleep(true)`.
+  `PrepareForSleep(true)`. A temporarily missing backing mount while the probe
+  is still up is treated as a transient recovery state instead.
 
 ### Offline mode
 

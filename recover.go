@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 	"time"
 )
 
-// recoverBacking restarts the backing rclone service after a fast EIO storm,
-// which usually means the SMB session inside the long-running rclone process
-// is stale rather than the NAS disks spinning up. It is single-flight and
-// rate-limited so a burst of FUSE requests causes at most one restart.
+var errRecoveryCooldown = errors.New("backing recovery was attempted less than 10s ago")
+
+// recoverBacking restarts the backing rclone service after a sustained fast
+// EIO streak, which usually means the SMB session inside the long-running
+// rclone process is stale rather than the NAS disks spinning up. It is
+// single-flight and rate-limited so a burst of FUSE requests causes at most
+// one restart. The wait for the backing mount uses the full recovery budget
+// because the backing unit may spend tens of seconds in ExecStartPre waiting
+// for the NAS.
 func (p *Proxy) recoverBacking() error {
 	if p.recoverHook != nil {
 		return p.recoverHook()
@@ -33,33 +39,42 @@ func (p *Proxy) recoverBacking() error {
 	}
 	if time.Since(p.lastRecover) < 10*time.Second {
 		p.recoverMu.Unlock()
-		return fmt.Errorf("backing recovery was attempted less than 10s ago")
+		return errRecoveryCooldown
 	}
 	p.recoverInProgress = true
 	p.recoverDone = make(chan struct{})
 	p.recoverMu.Unlock()
 
+	timeout := p.cfg.RecoverTimeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	start := time.Now()
+
+	p.recovering.Store(true)
+	p.updateOnline()
 	p.log.Printf("backing rclone looks unhealthy (fast EIO); restarting %s", service)
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "systemctl", "--user", "restart", service)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		p.log.Printf("restart %s failed: %v: %s", service, err, strings.TrimSpace(string(out)))
 	} else {
-		deadline := time.Now().Add(12 * time.Second)
-		for !isMountpoint(p.cfg.Backing) && time.Now().Before(deadline) {
+		deadline := start.Add(timeout)
+		for !p.backingIsMounted() && time.Now().Before(deadline) {
 			time.Sleep(150 * time.Millisecond)
 		}
-		if !isMountpoint(p.cfg.Backing) {
-			err = fmt.Errorf("backing mount %s did not reappear after restart", p.cfg.Backing)
+		if !p.backingIsMounted() {
+			err = fmt.Errorf("backing mount %s did not reappear after restart within %s", p.cfg.Backing, timeout)
 			p.log.Printf("%v", err)
 		} else {
-			p.log.Printf("backing %s restarted successfully", service)
+			p.log.Printf("backing %s restarted successfully in %s", service, time.Since(start).Round(time.Millisecond))
 		}
 	}
 
-	p.backingMounted.Store(isMountpoint(p.cfg.Backing))
+	p.backingMounted.Store(p.backingIsMounted())
+	p.recovering.Store(false)
 	p.updateOnline()
 
 	p.recoverMu.Lock()

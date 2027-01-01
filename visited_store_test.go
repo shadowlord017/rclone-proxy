@@ -110,6 +110,7 @@ func TestVisitedStoreRemoveAndRenameSubtree(t *testing.T) {
 
 func TestOfflineViewMergesVisitedCacheAndPin(t *testing.T) {
 	p := testVisitedProxy(t)
+	p.forcedOffline.Store(true)
 	p.online.Store(false)
 	p.cacheFiles = map[string]Entry{
 		"Photo/cached.jpg": {Rel: "Photo/cached.jpg", Mode: syscall.S_IFREG | 0644, Size: 10, Cached: true, Complete: true},
@@ -291,6 +292,7 @@ func TestOfflineViewWithoutVisitedUsesCacheAndPin(t *testing.T) {
 	}
 	close(p.remoteIdle)
 	p.online.Store(false)
+	p.forcedOffline.Store(true)
 	p.cacheFiles["Photo/2026/cached.jpg"] = Entry{Rel: "Photo/2026/cached.jpg", Mode: syscall.S_IFREG | 0644, Size: 10, Cached: true, Complete: true}
 	p.pinEntries["Docs/pin.txt"] = Entry{Rel: "Docs/pin.txt", Mode: syscall.S_IFREG | 0644, Size: 3, Pinned: true}
 	refreshDerivedIndex(p)

@@ -39,6 +39,8 @@ type Config struct {
 	ScanInterval       time.Duration
 	WakeTimeout        time.Duration
 	WakeRetryInterval  time.Duration
+	FastEIOGrace       time.Duration
+	RecoverTimeout     time.Duration
 	Remote             string
 	RcloneConfig       string
 	BackingService     string
@@ -94,7 +96,13 @@ type Proxy struct {
 	probeDown      atomic.Bool
 	backingMounted atomic.Bool
 	online         atomic.Bool
+	recovering     atomic.Bool
 	waking         atomic.Int32
+	openWritable   atomic.Int32
+
+	onlineMu       sync.Mutex
+	onlineWait     chan struct{}
+	mountpointHook func() bool
 
 	remoteMu    sync.Mutex
 	remoteOps   int
@@ -134,6 +142,12 @@ func NewProxy(cfg Config, logger *log.Logger) (*Proxy, error) {
 	}
 	if cfg.WakeRetryInterval <= 0 {
 		cfg.WakeRetryInterval = 500 * time.Millisecond
+	}
+	if cfg.FastEIOGrace <= 0 {
+		cfg.FastEIOGrace = 10 * time.Second
+	}
+	if cfg.RecoverTimeout <= 0 {
+		cfg.RecoverTimeout = 120 * time.Second
 	}
 	if cfg.StatsInterval <= 0 {
 		cfg.StatsInterval = 5 * time.Minute
@@ -207,13 +221,109 @@ func (p *Proxy) flushVisited(timeout time.Duration) error {
 
 func (p *Proxy) isOnline() bool { return p.online.Load() }
 
+func (p *Proxy) wakeTimeout() time.Duration {
+	if p.cfg.WakeTimeout > 0 {
+		return p.cfg.WakeTimeout
+	}
+	return 120 * time.Second
+}
+
+func (p *Proxy) notifyOnlineChange() {
+	p.onlineMu.Lock()
+	if p.onlineWait != nil {
+		close(p.onlineWait)
+	}
+	p.onlineWait = make(chan struct{})
+	p.onlineMu.Unlock()
+}
+
+func (p *Proxy) onlineNotifyCh() <-chan struct{} {
+	p.onlineMu.Lock()
+	defer p.onlineMu.Unlock()
+	if p.onlineWait == nil {
+		p.onlineWait = make(chan struct{})
+	}
+	return p.onlineWait
+}
+
+// waitingForBacking reports whether the proxy is offline only because the
+// backing mount is temporarily absent (for example while the backing service
+// is restarting), while the remote is not marked unreachable and offline was
+// not forced by the user or suspend.
+func (p *Proxy) waitingForBacking() bool {
+	return !p.isOnline() && !p.forcedOffline.Load() && !p.probeDown.Load() &&
+		(p.recovering.Load() || !p.backingMounted.Load())
+}
+
+func (p *Proxy) waitForOnline(deadline time.Time) bool {
+	for {
+		if p.isOnline() {
+			return true
+		}
+		if !p.waitingForBacking() {
+			return false
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		ch := p.onlineNotifyCh()
+		if p.isOnline() {
+			return true
+		}
+		if !p.waitingForBacking() {
+			return false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		case <-p.stopCh:
+			timer.Stop()
+			return false
+		}
+	}
+}
+
+// waitForBackingRecovery waits up to wake-timeout for a transient backing
+// outage to clear. Hard offline states return immediately.
+func (p *Proxy) waitForBackingRecovery() {
+	if p.isOnline() || !p.waitingForBacking() {
+		return
+	}
+	_ = p.waitForOnline(time.Now().Add(p.wakeTimeout()))
+}
+
+// prepareMutation waits through a transient backing restart and reports
+// whether mutating operations are currently allowed. Hard offline mode keeps
+// returning EROFS immediately.
+func (p *Proxy) prepareMutation() syscall.Errno {
+	if p.isOnline() {
+		return 0
+	}
+	p.waitForBackingRecovery()
+	if p.isOnline() {
+		return 0
+	}
+	return syscall.EROFS
+}
+
+func (p *Proxy) backingIsMounted() bool {
+	if p.mountpointHook != nil {
+		return p.mountpointHook()
+	}
+	return isMountpoint(p.cfg.Backing)
+}
+
 func (p *Proxy) updateOnline() bool {
-	now := !p.probeDown.Load() && p.backingMounted.Load() && !p.forcedOffline.Load()
+	now := !p.probeDown.Load() && p.backingMounted.Load() && !p.forcedOffline.Load() && !p.recovering.Load()
 	prev := p.online.Load()
 	if now != prev {
 		if now {
 			p.online.Store(true)
-			p.log.Printf("going ONLINE (probe=%v backing_mounted=%v forced_offline=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load())
+			p.log.Printf("going ONLINE (probe=%v backing_mounted=%v forced_offline=%v recovering=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load(), p.recovering.Load())
 			p.triggerScan()
 			p.triggerStats()
 		} else {
@@ -223,9 +333,13 @@ func (p *Proxy) updateOnline() bool {
 			p.scanCache()
 			p.scanPin()
 			p.online.Store(false)
-			p.log.Printf("going OFFLINE (probe=%v backing_mounted=%v forced_offline=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load())
+			p.log.Printf("going OFFLINE (probe=%v backing_mounted=%v forced_offline=%v recovering=%v)", p.probeOK.Load(), p.backingMounted.Load(), p.forcedOffline.Load(), p.recovering.Load())
 		}
 	}
+	// Wake operations waiting for a transient backing recovery even when the
+	// online flag itself did not change (for example probe down or forced
+	// offline while already offline).
+	p.notifyOnlineChange()
 	return now
 }
 
@@ -310,7 +424,7 @@ func (p *Proxy) probeOnce() {
 			p.log.Printf("probe failed %d times in a row: marking NAS unreachable", n)
 		}
 	}
-	p.backingMounted.Store(isMountpoint(p.cfg.Backing))
+	p.backingMounted.Store(p.backingIsMounted())
 	p.updateOnline()
 }
 

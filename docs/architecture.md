@@ -75,15 +75,27 @@ repopulate the directory skeleton.
   errors such as `ENOENT` are not retried. When the budget is exhausted the
   operation returns `EIO`; the proxy never replaces an error with an empty
   listing while it believes the server is online.
+- If the backing mount is temporarily missing while the probe is not down and
+  offline was not forced (for example during a backing service restart), the
+  proxy treats this as a transient recovery state. Mutations, opens and
+  lookups wait for the backing mount to return (bounded by `--wake-timeout`
+  and `--recover-timeout`) instead of failing immediately with
+  `EROFS`/`ENETDOWN`.
 - The proxy probes the TCP address from `--probe` and checks whether the
-  backing mount is present. It enters offline only after
+  backing mount is present. Hard read-only offline mode is entered after
   `--probe-failures` consecutive failed probes, an explicit `offline`
-  command, or `PrepareForSleep(true)`.
+  command, or `PrepareForSleep(true)`. A missing backing mount while the
+  probe is healthy is handled as the transient recovery state above.
 - **Fast EIO recovery:** if rclone fails quickly with `EIO` while the probe
-  succeeds and the backing mount is present, the proxy treats it as a
-  wedged remote session (for example an SMB connection pool problem). It
-  restarts the service named by `--backing-service` (single-flight with a
-  10 second cooldown) and retries.
+  succeeds and the backing mount is present, the proxy retries for
+  `--fast-eio-grace` before treating it as a wedged remote session (for
+  example an SMB connection pool problem). Only sustained fast EIO restarts
+  the service named by `--backing-service` (single-flight with a 10 second
+  cooldown) and retries. The restart is skipped while writable file handles
+  are open, because restarting the backing mount invalidates those handles.
+  Rename, unlink and rmdir are retried without restarting the backing service
+  at all: an SMB sharing violation while a file is still open/uploading is
+  transient and is not fixed by a restart.
 
 ## Offline mode
 

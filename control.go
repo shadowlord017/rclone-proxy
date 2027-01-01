@@ -28,6 +28,7 @@ type Status struct {
 	ProbeOK        bool         `json:"probe_ok"`
 	BackingMounted bool         `json:"backing_mounted"`
 	ForcedOffline  bool         `json:"forced_offline"`
+	Recovering     bool         `json:"recovering"`
 	CacheFiles     int          `json:"cache_files"`
 	CacheComplete  int          `json:"cache_complete"`
 	PinnedEntries  int          `json:"pinned_entries"`
@@ -38,6 +39,7 @@ type Status struct {
 	ProbeDown      bool         `json:"probe_down"`
 	ProbeFailures  int32        `json:"probe_failures"`
 	WakingOps      int32        `json:"waking_ops"`
+	OpenWritable   int32        `json:"open_writable"`
 	WakeTimeout    string       `json:"wake_timeout"`
 	CacheBytes     int64        `json:"cache_logical_bytes"`
 	PinnedBytes    int64        `json:"pinned_logical_bytes"`
@@ -61,6 +63,7 @@ func (p *Proxy) status() Status {
 		ProbeOK:        p.probeOK.Load(),
 		BackingMounted: p.backingMounted.Load(),
 		ForcedOffline:  p.forcedOffline.Load(),
+		Recovering:     p.recovering.Load(),
 		CacheFiles:     cacheN,
 		CacheComplete:  completeN,
 		PinnedEntries:  len(p.pinEntries),
@@ -75,6 +78,8 @@ func (p *Proxy) status() Status {
 	st.State = "online"
 	if p.forcedOffline.Load() {
 		st.State = "forced-offline"
+	} else if p.recovering.Load() {
+		st.State = "recovering"
 	} else if !p.isOnline() {
 		st.State = "offline"
 	} else if p.waking.Load() > 0 {
@@ -83,7 +88,8 @@ func (p *Proxy) status() Status {
 	st.ProbeDown = p.probeDown.Load()
 	st.ProbeFailures = p.probeFailures.Load()
 	st.WakingOps = p.waking.Load()
-	st.WakeTimeout = p.cfg.WakeTimeout.String()
+	st.OpenWritable = p.openWritable.Load()
+	st.WakeTimeout = p.wakeTimeout().String()
 	p.statsMu.RLock()
 	if p.remoteStats != nil {
 		rs := *p.remoteStats

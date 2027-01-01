@@ -104,6 +104,8 @@ func cmdDaemon(args []string) error {
 	fsFlags.IntVar(&cfg.ProbeFailThreshold, "probe-failures", 3, "consecutive probe failures before offline")
 	fsFlags.DurationVar(&cfg.WakeTimeout, "wake-timeout", 120*time.Second, "how long to retry online ops while NAS/HDD wakes")
 	fsFlags.DurationVar(&cfg.WakeRetryInterval, "wake-retry-interval", 500*time.Millisecond, "initial retry interval while waiting for NAS/HDD")
+	fsFlags.DurationVar(&cfg.FastEIOGrace, "fast-eio-grace", 10*time.Second, "how long fast EIO must persist before restarting the backing service")
+	fsFlags.DurationVar(&cfg.RecoverTimeout, "recover-timeout", 120*time.Second, "how long to wait for the backing mount after restarting the backing service")
 	fsFlags.StringVar(&cfg.Remote, "remote", "", "rclone remote for about/statfs, e.g. myremote:private")
 	fsFlags.StringVar(&cfg.RcloneConfig, "rclone-config", "", "rclone config path")
 	fsFlags.StringVar(&cfg.BackingService, "backing-service", "", "systemd user service to restart if backing rclone SMB session wedges")

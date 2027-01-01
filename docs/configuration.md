@@ -31,9 +31,11 @@ Optional:
 | `--probe-failures N` | `3` | Consecutive failed probes required to switch to offline. |
 | `--wake-timeout DURATION` | `120s` | Maximum retry window for remote operations while a remote or disk wakes up. |
 | `--wake-retry-interval DURATION` | `500ms` | Initial retry interval; grows with backoff. |
+| `--fast-eio-grace DURATION` | `10s` | How long fast `EIO` must persist before the backing service is considered wedged. |
+| `--recover-timeout DURATION` | `120s` | How long to wait for the backing mount after restarting the backing service. |
 | `--remote REMOTE:PATH` | empty | Remote used for `rclone about` filesystem statistics. |
 | `--rclone-config PATH` | empty | Path to `rclone.conf` passed to helper rclone commands. |
-| `--backing-service UNIT` | empty | systemd user service restarted when a fast `EIO` indicates a wedged backing session. |
+| `--backing-service UNIT` | empty | systemd user service restarted when sustained fast `EIO` indicates a wedged backing session (not restarted while writable handles are open). |
 | `--uid UID` | current uid | Owner uid presented on files. |
 | `--gid GID` | current gid | Owner gid presented on files. |
 | `--allow-other` | false | Mount with `allow_other` and `default_permissions`. Requires `user_allow_other` in `/etc/fuse.conf`. |
